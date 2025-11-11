@@ -16,7 +16,7 @@ public class ProxyHandler
         _filter = filter;
         _logger = logger;
     }
-    
+
     public async Task HandleClientAsync(TcpClient client)
     {
         //client information(ip, port)
@@ -50,7 +50,8 @@ public class ProxyHandler
                 }
                 else
                 {
-                    await HandleHttpRequestAsync(requestLine, headers, clientStream, reader, clientEndpoint).ConfigureAwait(false);
+                    await HandleHttpRequestAsync(requestLine, headers, clientStream, reader, clientEndpoint)
+                        .ConfigureAwait(false);
                 }
             }
             catch (Exception ex)
@@ -59,7 +60,7 @@ public class ProxyHandler
             }
         }
     }
-    
+
     private static async Task<(string[] names, string[] values)> ReadHeadersAsync(StreamReader reader)
     {
         var names = new List<string>();
@@ -77,6 +78,182 @@ public class ProxyHandler
                 values.Add(value);
             }
         }
+
         return (names.ToArray(), values.ToArray());
+    }
+
+    private async Task HandleHttpRequestAsync(string requestLine, (string[] names, string[] values) headers,
+        NetworkStream clientStream, StreamReader clientReader, string clientEndpoint)
+    {
+        // Parse request line: "GET http://example.com/path HTTP/1.1" OR "GET /path HTTP/1.1"
+        string[] parts = requestLine.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 3) return;
+
+        string method = parts[0];
+        string uri = parts[1]; // might be absolute URI or absolute path
+        string version = parts[2];
+
+        // Determine host: from Host header or from absolute URI
+        string host = GetHeaderValue(headers, "Host");
+        if (string.IsNullOrEmpty(host))
+        {
+            // if uri is absolute, extract host
+            //GET http://example.com/index.html HTTP/1.1
+            if (uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var u = new Uri(uri);
+                    host = u.Host + (u.IsDefaultPort ? "" : $":{u.Port}");
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        if (string.IsNullOrEmpty(host))
+        {
+            // cannot determine host -> bad request(header❌ uri❌)
+            var bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+            await clientStream.WriteAsync(Encoding.ASCII.GetBytes(bad), 0, bad.Length).ConfigureAwait(false);
+            return;
+        }
+
+        // check filtering
+        string hostOnly = host.Split(':')[0];
+        if (_filter.IsBlocked(hostOnly))
+        {
+            var resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+            await clientStream.WriteAsync(Encoding.ASCII.GetBytes(resp), 0, resp.Length).ConfigureAwait(false);
+            _logger.Log($"Blocked {method} {uri} from {clientEndpoint}");
+            return;
+        }
+
+        // Build cache key (only cache GET)
+        string? cacheKey = method.Equals("GET", StringComparison.OrdinalIgnoreCase) ? uri : null;
+        if (cacheKey != null && _cache.TryGet(cacheKey, out byte[]? cachedResponse))
+        {
+            // Serve from cache
+            await clientStream.WriteAsync(cachedResponse!, 0, cachedResponse!.Length).ConfigureAwait(false);
+            _logger.Log($"Cache HIT: {uri} for {clientEndpoint}");
+            return;
+        }
+
+        // Prepare to forward request to destination server.
+        // Resolve host and port
+        string[] hp = host.Split(':', 2);
+        string hostname = hp[0];
+        int port = hp.Length > 1 && int.TryParse(hp[1], out int parsed) ? parsed : 80;
+
+        try
+        {
+            using TcpClient server = new TcpClient();
+            await server.ConnectAsync(hostname, port).ConfigureAwait(false);
+            using NetworkStream serverStream = server.GetStream();
+
+            // Create request to send to origin server.
+            // If client sent absolute URI, need to convert to relative path
+            string path = uri;
+            if (uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var u = new Uri(uri);
+                    path = u.PathAndQuery;
+                }
+                catch
+                {
+                }
+            }
+
+            // Rebuild request line with relative path
+            string forwardRequestLine = $"{method} {path} {version}\r\n";
+            await serverStream.WriteAsync(Encoding.ASCII.GetBytes(forwardRequestLine)).ConfigureAwait(false);
+
+            // Forward headers: but ensure Host header exists and remove Proxy-Connection header
+            for (int i = 0; i < headers.names.Length; i++)
+            {
+                string name = headers.names[i];
+                string value = headers.values[i];
+
+                if (string.Equals(name, "Proxy-Connection", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (string.Equals(name, "Connection", StringComparison.OrdinalIgnoreCase))
+                {
+                    // replace Connection header to close to simplify
+                    value = "close";
+                }
+
+                string headerLine = $"{name}: {value}\r\n";
+                await serverStream.WriteAsync(Encoding.ASCII.GetBytes(headerLine)).ConfigureAwait(false);
+            }
+
+            // End headers
+            await serverStream.WriteAsync(Encoding.ASCII.GetBytes("\r\n")).ConfigureAwait(false);
+
+            // If there is a body (e.g., POST), read from client and forward.
+            // Check Content-Length
+            if (int.TryParse(GetHeaderValue(headers, "Content-Length"), out int contentLength) && contentLength > 0)
+            {
+                char[] buffer = new char[8192];
+                int remaining = contentLength;
+                var sw = new StreamWriter(serverStream, Encoding.ASCII, 8192, leaveOpen: true) { AutoFlush = true };
+                while (remaining > 0)
+                {
+                    int toRead = Math.Min(buffer.Length, remaining);
+                    int read = await clientReader.ReadAsync(buffer, 0, toRead).ConfigureAwait(false);
+                    if (read == 0) break;
+                    byte[] bytes = Encoding.ASCII.GetBytes(buffer, 0, read);
+                    await serverStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+                    remaining -= read;
+                }
+            }
+
+            // Read response from server and forward to client. We'll buffer the response to optionally cache.
+            using var ms = new MemoryStream();
+            byte[] respBuffer = new byte[BufferSize];
+            // Read from serverStream until server closes or timeout
+            int r;
+            while ((r = await serverStream.ReadAsync(respBuffer, 0, respBuffer.Length).ConfigureAwait(false)) > 0)
+            {
+                await clientStream.WriteAsync(respBuffer, 0, r).ConfigureAwait(false);
+                ms.Write(respBuffer, 0, r);
+            }
+
+            byte[] fullResponse = ms.ToArray();
+
+            // If GET, add to cache (simple policy)
+            if (cacheKey != null)
+            {
+                _cache.Add(cacheKey, fullResponse);
+                _logger.Log($"Cached {cacheKey}");
+            }
+
+            _logger.Log($"Proxied {method} {uri} for {clientEndpoint} -> {hostname}:{port}");
+        }
+        catch (Exception ex)
+        {
+            _logger.Log($"Error proxying {uri} for {clientEndpoint}: {ex.Message}");
+            try
+            {
+                var resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
+                await clientStream.WriteAsync(Encoding.ASCII.GetBytes(resp), 0, resp.Length).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+    }
+    
+    private static string? GetHeaderValue((string[] names, string[] values) headers, string key)
+    {
+        for (int i = 0; i < headers.names.Length; i++)
+        {
+            if (string.Equals(headers.names[i], key, StringComparison.OrdinalIgnoreCase))
+                return headers.values[i];
+        }
+        return null;
     }
 }
