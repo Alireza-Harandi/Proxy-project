@@ -318,4 +318,22 @@ public class ProxyHandler
             }
         }
 
+     
+        private async Task RelayStreamsAsync(NetworkStream input, NetworkStream output, CancellationToken ct)
+        {
+            byte[] buffer = new byte[BufferSize];
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    int read = await input.ReadAsync(buffer, 0, buffer.Length, ct).ConfigureAwait(false);
+                    if (read == 0) break;
+                    await output.WriteAsync(buffer, 0, read, ct).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (IOException) { }
+            catch (Exception) { }
+        }
+
 }
