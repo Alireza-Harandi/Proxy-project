@@ -1,4 +1,7 @@
-﻿namespace Proxy;
+﻿using System.Net.Sockets;
+using System.Text;
+
+namespace Proxy;
 
 public class ProxyHandler
 {
@@ -12,5 +15,48 @@ public class ProxyHandler
         _cache = cache;
         _filter = filter;
         _logger = logger;
+    }
+    
+    public async Task HandleClientAsync(TcpClient client)
+    {
+        //client information(ip, port)
+        string clientEndpoint = client.Client.RemoteEndPoint?.ToString() ?? "unknown";
+        using (client)
+        {
+            try
+            {
+                using NetworkStream clientStream = client.GetStream();
+                clientStream.ReadTimeout = 30_000;
+                clientStream.WriteTimeout = 30_000;
+
+                // Read full request headers from client
+                var reader = new StreamReader(clientStream, Encoding.ASCII, false, 8192, leaveOpen: true);
+                //GET http://example.com/path HTTP/1.1
+                //CONNECT www.google.com:443 HTTP/1.1
+                string? requestLine = await reader.ReadLineAsync().ConfigureAwait(false);
+                if (string.IsNullOrEmpty(requestLine))
+                    return;
+
+                // Read headers
+                //(names[], values[])
+                var headers = await ReadHeadersAsync(reader).ConfigureAwait(false);
+
+                _logger.Log($"{clientEndpoint} -> {requestLine}");
+                Console.WriteLine($"[>] {clientEndpoint} : {requestLine}");
+
+                if (requestLine.StartsWith("CONNECT", StringComparison.OrdinalIgnoreCase))
+                {
+                    await HandleConnectAsync(requestLine, clientStream, clientEndpoint).ConfigureAwait(false);
+                }
+                else
+                {
+                    await HandleHttpRequestAsync(requestLine, headers, clientStream, reader, clientEndpoint).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Log($"Error handling client {clientEndpoint}: {ex.Message}");
+            }
+        }
     }
 }
