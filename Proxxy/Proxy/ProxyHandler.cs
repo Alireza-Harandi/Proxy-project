@@ -256,4 +256,84 @@ public class ProxyHandler
         }
         return null;
     }
+     private async Task HandleConnectAsync(string requestLine, NetworkStream clientStream, string clientEndpoint)
+        {
+            // Example requestLine: "CONNECT www.google.com:443 HTTP/1.1"
+            string[] parts = requestLine.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2)
+            {
+                return;
+            }
+
+            string hostPort = parts[1];
+            string[] hp = hostPort.Split(':', 2);
+            string host = hp[0];
+            int port = hp.Length > 1 && int.TryParse(hp[1], out int p) ? p : 443;
+
+            if (_filter.IsBlocked(host))
+            {
+                var resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+                byte[] respBytes = Encoding.ASCII.GetBytes(resp);
+                await clientStream.WriteAsync(respBytes, 0, respBytes.Length).ConfigureAwait(false);
+                _logger.Log($"Blocked CONNECT to {host}:{port} from {clientEndpoint}");
+                return;
+            }
+
+            TcpClient server = new TcpClient();
+            try
+            {
+                await server.ConnectAsync(host, port).ConfigureAwait(false);
+                // Send 200 back to client
+                var ok = "HTTP/1.1 200 Connection established\r\n\r\n";
+                byte[] okBytes = Encoding.ASCII.GetBytes(ok);
+                await clientStream.WriteAsync(okBytes, 0, okBytes.Length).ConfigureAwait(false);
+
+                using NetworkStream serverStream = server.GetStream();
+
+                // Start bidirectional copy
+                var cts = new CancellationTokenSource();
+                Task t1 = RelayStreamsAsync(clientStream, serverStream, cts.Token);
+                Task t2 = RelayStreamsAsync(serverStream, clientStream, cts.Token);
+
+                await Task.WhenAny(t1, t2).ConfigureAwait(false);
+                cts.Cancel();
+                await Task.WhenAll(t1.ContinueWith(_ => { }), t2.ContinueWith(_ => { })).ConfigureAwait(false);
+
+                _logger.Log($"Tunneled {host}:{port} for {clientEndpoint}");
+            }
+            catch (Exception ex)
+            {
+                _logger.Log($"CONNECT error {host}:{port} - {ex.Message}");
+                try
+                {
+                    var resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
+                    byte[] respBytes = Encoding.ASCII.GetBytes(resp);
+                    await clientStream.WriteAsync(respBytes, 0, respBytes.Length).ConfigureAwait(false);
+                }
+                catch { }
+            }
+            finally
+            {
+                server.Close();
+            }
+        }
+
+     
+        private async Task RelayStreamsAsync(NetworkStream input, NetworkStream output, CancellationToken ct)
+        {
+            byte[] buffer = new byte[BufferSize];
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    int read = await input.ReadAsync(buffer, 0, buffer.Length, ct).ConfigureAwait(false);
+                    if (read == 0) break;
+                    await output.WriteAsync(buffer, 0, read, ct).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (IOException) { }
+            catch (Exception) { }
+        }
+
 }
