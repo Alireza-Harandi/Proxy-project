@@ -1,6 +1,6 @@
 using System.Collections.Concurrent;
 
-namespace Proxxy;
+namespace Proxy;
 
 public class CacheManager(int maxEntries = 100)
 {

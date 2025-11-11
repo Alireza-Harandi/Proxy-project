@@ -1,4 +1,4 @@
-namespace Proxxy;
+namespace Proxy;
 
 public class Logger
 {

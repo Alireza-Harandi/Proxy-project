@@ -1,6 +1,6 @@
 ﻿
 Microsoft Visual Studio Solution File, Format Version 12.00
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Proxxy", "Proxxy\Proxxy.csproj", "{EA592A91-DE69-4997-8463-E5CEA45B0865}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Proxy", "Proxy\Proxy.csproj", "{EA592A91-DE69-4997-8463-E5CEA45B0865}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
