@@ -59,4 +59,24 @@ public class ProxyHandler
             }
         }
     }
+    
+    private static async Task<(string[] names, string[] values)> ReadHeadersAsync(StreamReader reader)
+    {
+        var names = new List<string>();
+        var values = new List<string>();
+
+        string? line;
+        while (!string.IsNullOrEmpty(line = await reader.ReadLineAsync().ConfigureAwait(false)))
+        {
+            int idx = line.IndexOf(':');
+            if (idx > 0)
+            {
+                string name = line.Substring(0, idx).Trim();
+                string value = line.Substring(idx + 1).Trim();
+                names.Add(name);
+                values.Add(value);
+            }
+        }
+        return (names.ToArray(), values.ToArray());
+    }
 }
