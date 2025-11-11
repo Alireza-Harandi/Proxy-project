@@ -31,4 +31,18 @@ public class FilterManager
             _blacklist.Add(t);
         }
     }
+    
+    public bool IsBlocked(string hostname)
+    {
+        if (string.IsNullOrEmpty(hostname)) return false;
+        if (_blacklist.Contains(hostname)) return true;
+        
+        foreach (var b in _blacklist)
+        {
+            if (hostname.EndsWith("." + b, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
 }
