@@ -23,7 +23,7 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
         {
             try
             {
-                using NetworkStream clientStream = client.GetStream();
+                await using NetworkStream clientStream = client.GetStream();
                 clientStream.ReadTimeout = 30_000;
                 clientStream.WriteTimeout = 30_000;
 
@@ -106,6 +106,7 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
                 }
                 catch
                 {
+                    // ignored
                 }
             }
         }
@@ -161,6 +162,7 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
                 }
                 catch
                 {
+                    // ignored
                 }
             }
 
@@ -181,7 +183,7 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
                 string headerLine = $"{name}: {value}\r\n";
                 await serverStream.WriteAsync(Encoding.ASCII.GetBytes(headerLine)).ConfigureAwait(false);
             }
-            
+
             if (cachedEtag != null)
             {
                 // Send if-none-match with ETag to server
@@ -200,7 +202,6 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
                 {
                     char[] buffer = new char[8192];
                     int remaining = contentLength;
-                    var sw = new StreamWriter(serverStream, Encoding.ASCII, 8192, leaveOpen: true) { AutoFlush = true };
                     while (remaining > 0)
                     {
                         int toRead = Math.Min(buffer.Length, remaining);
@@ -259,6 +260,7 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             }
             catch
             {
+                // ignored
             }
         }
     }
@@ -328,6 +330,7 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             }
             catch
             {
+                // ignored
             }
         }
         finally
@@ -356,6 +359,7 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
         }
         catch (Exception)
         {
+            // ignored
         }
     }
 
