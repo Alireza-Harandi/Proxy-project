@@ -12,6 +12,7 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
         //client information(ip, port)
         string clientEndpoint = client.Client.RemoteEndPoint?.ToString() ?? "unknown";
 
+        //check request limit
         if (!rateLimiter.IsAllowed(clientEndpoint.Split(':').First()))
         {
             await SendRateLimitExceededAsync(client);
@@ -22,7 +23,7 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
         {
             try
             {
-                using NetworkStream clientStream = client.GetStream();
+                await using NetworkStream clientStream = client.GetStream();
                 clientStream.ReadTimeout = 30_000;
                 clientStream.WriteTimeout = 30_000;
 
@@ -82,19 +83,19 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
     private async Task HandleHttpRequestAsync(string requestLine, (string[] names, string[] values) headers,
         NetworkStream clientStream, StreamReader clientReader, string clientEndpoint)
     {
-        // Parse request line: "GET http://example.com/path HTTP/1.1" OR "GET /path HTTP/1.1"
+        // GET http://example.com/path HTTP/1.1 OR GET /path HTTP/1.1
         string[] parts = requestLine.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 3) return;
 
         string method = parts[0];
-        string uri = parts[1]; // might be absolute URI or absolute path
+        string uri = parts[1]; // absolute URI or absolute path
         string version = parts[2];
 
-        // Determine host: from Host header or from absolute URI
-        string host = GetHeaderValue(headers, "Host");
+        // Get host from header or absolute URI
+        string? host = GetHeaderValue(headers, "Host");
         if (string.IsNullOrEmpty(host))
         {
-            // if uri is absolute, extract host
+            // if uri is absolute
             //GET http://example.com/index.html HTTP/1.1
             if (uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
             {
@@ -105,13 +106,14 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
                 }
                 catch
                 {
+                    // ignored
                 }
             }
         }
 
         if (string.IsNullOrEmpty(host))
         {
-            // cannot determine host -> bad request(header❌ uri❌)
+            // cannot get host
             var bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
             await clientStream.WriteAsync(Encoding.ASCII.GetBytes(bad), 0, bad.Length).ConfigureAwait(false);
             return;
@@ -127,17 +129,15 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             return;
         }
 
-        // Build cache key (only cache GET)
+        // check cache and get ETag if exists
         string? cacheKey = method.Equals("GET", StringComparison.OrdinalIgnoreCase) ? uri : null;
-        if (cacheKey != null && cache.TryGet(cacheKey, out byte[]? cachedResponse))
+        string? cachedEtag = null;
+        byte[]? cachedResponse = null;
+        if (cacheKey != null && cache.TryGet(cacheKey, out cachedResponse, out cachedEtag))
         {
-            // Serve from cache
-            await clientStream.WriteAsync(cachedResponse!, 0, cachedResponse!.Length).ConfigureAwait(false);
-            logger.Log($"Cache HIT: {uri} for {clientEndpoint}");
-            return;
+            logger.Log($"Cache entry found for {uri} with ETag={cachedEtag ?? "none"}");
         }
 
-        // Prepare to forward request to destination server.
         // Resolve host and port
         string[] hp = host.Split(':', 2);
         string hostname = hp[0];
@@ -149,12 +149,12 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             await server.ConnectAsync(hostname, port).ConfigureAwait(false);
             using NetworkStream serverStream = server.GetStream();
 
-            // Create request to send to origin server.
-            // If client sent absolute URI, need to convert to relative path
+            // Create request to send to server
             string path = uri;
             if (uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
                 uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             {
+                // client sent absolute URI -> relative path
                 try
                 {
                     var u = new Uri(uri);
@@ -162,14 +162,14 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
                 }
                 catch
                 {
+                    // ignored
                 }
             }
 
-            // Rebuild request line with relative path
             string forwardRequestLine = $"{method} {path} {version}\r\n";
             await serverStream.WriteAsync(Encoding.ASCII.GetBytes(forwardRequestLine)).ConfigureAwait(false);
 
-            // Forward headers: but ensure Host header exists and remove Proxy-Connection header
+            // Forward headers
             for (int i = 0; i < headers.names.Length; i++)
             {
                 string name = headers.names[i];
@@ -178,54 +178,74 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
                 if (string.Equals(name, "Proxy-Connection", StringComparison.OrdinalIgnoreCase))
                     continue;
                 if (string.Equals(name, "Connection", StringComparison.OrdinalIgnoreCase))
-                {
-                    // replace Connection header to close to simplify
                     value = "close";
-                }
 
                 string headerLine = $"{name}: {value}\r\n";
                 await serverStream.WriteAsync(Encoding.ASCII.GetBytes(headerLine)).ConfigureAwait(false);
             }
 
-            // End headers
-            await serverStream.WriteAsync(Encoding.ASCII.GetBytes("\r\n")).ConfigureAwait(false);
-
-            // If there is a body (e.g., POST), read from client and forward.
-            // Check Content-Length
-            if (int.TryParse(GetHeaderValue(headers, "Content-Length"), out int contentLength) && contentLength > 0)
+            if (cachedEtag != null)
             {
-                char[] buffer = new char[8192];
-                int remaining = contentLength;
-                var sw = new StreamWriter(serverStream, Encoding.ASCII, 8192, leaveOpen: true) { AutoFlush = true };
-                while (remaining > 0)
+                // Send if-none-match with ETag to server
+                string ifNoneMatch = $"If-None-Match: {cachedEtag}\r\n";
+                await serverStream.WriteAsync(Encoding.ASCII.GetBytes(ifNoneMatch)).ConfigureAwait(false);
+                logger.Log($"Sent If-None-Match for {uri}: {cachedEtag}");
+                // End headers
+                await serverStream.WriteAsync(Encoding.ASCII.GetBytes("\r\n")).ConfigureAwait(false);
+            }
+            else
+            {
+                // End headers
+                await serverStream.WriteAsync(Encoding.ASCII.GetBytes("\r\n")).ConfigureAwait(false);
+                // If there is a body -> read from client and forward
+                if (int.TryParse(GetHeaderValue(headers, "Content-Length"), out int contentLength) && contentLength > 0)
                 {
-                    int toRead = Math.Min(buffer.Length, remaining);
-                    int read = await clientReader.ReadAsync(buffer, 0, toRead).ConfigureAwait(false);
-                    if (read == 0) break;
-                    byte[] bytes = Encoding.ASCII.GetBytes(buffer, 0, read);
-                    await serverStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
-                    remaining -= read;
+                    char[] buffer = new char[8192];
+                    int remaining = contentLength;
+                    while (remaining > 0)
+                    {
+                        int toRead = Math.Min(buffer.Length, remaining);
+                        int read = await clientReader.ReadAsync(buffer, 0, toRead).ConfigureAwait(false);
+                        if (read == 0) break;
+                        byte[] bytes = Encoding.ASCII.GetBytes(buffer, 0, read);
+                        await serverStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+                        remaining -= read;
+                    }
                 }
             }
 
-            // Read response from server and forward to client. We'll buffer the response to optionally cache.
+            // Read from serverStream until server closes or timeout
             using var ms = new MemoryStream();
             byte[] respBuffer = new byte[BufferSize];
-            // Read from serverStream until server closes or timeout
             int r;
             while ((r = await serverStream.ReadAsync(respBuffer, 0, respBuffer.Length).ConfigureAwait(false)) > 0)
             {
-                await clientStream.WriteAsync(respBuffer, 0, r).ConfigureAwait(false);
                 ms.Write(respBuffer, 0, r);
             }
 
             byte[] fullResponse = ms.ToArray();
+            string responseText = Encoding.ASCII.GetString(fullResponse);
 
-            // If GET, add to cache (simple policy)
+            // Cache content have not changed
+            if (cachedEtag != null && responseText.StartsWith("HTTP/1.1 304"))
+            {
+                await clientStream.WriteAsync(cachedResponse!, 0, cachedResponse!.Length).ConfigureAwait(false);
+                logger.Log($"ETag cache HIT (304 Not Modified): {uri}");
+                return;
+            }
+
+            // Sending a response from server to client
+            await clientStream.WriteAsync(fullResponse, 0, fullResponse.Length).ConfigureAwait(false);
+
+            // Add to Cache or Update
+            string? newEtag = ExtractETag(responseText);
             if (cacheKey != null)
             {
-                cache.Add(cacheKey, fullResponse);
-                logger.Log($"Cached {cacheKey}");
+                cache.Add(cacheKey, fullResponse, newEtag);
+
+                logger.Log(cachedEtag != null
+                    ? $"Cached {uri} UPDATED with ETag={newEtag ?? "none"}"
+                    : $"Cached {uri} ADDED with ETag={newEtag ?? "none"}");
             }
 
             logger.Log($"Proxied {method} {uri} for {clientEndpoint} -> {hostname}:{port}");
@@ -240,6 +260,7 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             }
             catch
             {
+                // ignored
             }
         }
     }
@@ -282,14 +303,12 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
         try
         {
             await server.ConnectAsync(host, port).ConfigureAwait(false);
-            // Send 200 back to client
             var ok = "HTTP/1.1 200 Connection established\r\n\r\n";
             byte[] okBytes = Encoding.ASCII.GetBytes(ok);
             await clientStream.WriteAsync(okBytes, 0, okBytes.Length).ConfigureAwait(false);
 
             using NetworkStream serverStream = server.GetStream();
 
-            // Start bidirectional copy
             var cts = new CancellationTokenSource();
             Task t1 = RelayStreamsAsync(clientStream, serverStream, cts.Token);
             Task t2 = RelayStreamsAsync(serverStream, clientStream, cts.Token);
@@ -311,6 +330,7 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             }
             catch
             {
+                // ignored
             }
         }
         finally
@@ -339,9 +359,10 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
         }
         catch (Exception)
         {
+            // ignored
         }
     }
-    
+
     private async Task SendRateLimitExceededAsync(TcpClient client)
     {
         string response = "HTTP/1.1 429 Too Many Requests\r\n" +
@@ -353,5 +374,17 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
         byte[] buffer = Encoding.ASCII.GetBytes(response);
         await client.GetStream().WriteAsync(buffer, 0, buffer.Length);
         client.Close();
+    }
+
+    private static string? ExtractETag(string httpResponse)
+    {
+        var lines = httpResponse.Split("\r\n");
+        foreach (var line in lines)
+        {
+            if (line.StartsWith("ETag:", StringComparison.OrdinalIgnoreCase))
+                return line.Substring(5).Trim();
+        }
+
+        return null;
     }
 }
