@@ -12,6 +12,7 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
         //client information(ip, port)
         string clientEndpoint = client.Client.RemoteEndPoint?.ToString() ?? "unknown";
 
+        //check request limit
         if (!rateLimiter.IsAllowed(clientEndpoint.Split(':').First()))
         {
             await SendRateLimitExceededAsync(client);
@@ -127,14 +128,13 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             return;
         }
 
-        // Build cache key (only cache GET)
+        // check cache and get ETag if exists
         string? cacheKey = method.Equals("GET", StringComparison.OrdinalIgnoreCase) ? uri : null;
-        if (cacheKey != null && cache.TryGet(cacheKey, out byte[]? cachedResponse))
+        string? cachedEtag = null;
+        byte[]? cachedResponse = null;
+        if (cacheKey != null && cache.TryGet(cacheKey, out cachedResponse, out cachedEtag))
         {
-            // Serve from cache
-            await clientStream.WriteAsync(cachedResponse!, 0, cachedResponse!.Length).ConfigureAwait(false);
-            logger.Log($"Cache HIT: {uri} for {clientEndpoint}");
-            return;
+            logger.Log($"Cache entry found for {uri} with ETag={cachedEtag ?? "none"}");
         }
 
         // Prepare to forward request to destination server.
@@ -187,6 +187,14 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
                 await serverStream.WriteAsync(Encoding.ASCII.GetBytes(headerLine)).ConfigureAwait(false);
             }
 
+            // Send if-none-match with ETag to server
+            if (cachedEtag != null)
+            {
+                string ifNoneMatch = $"If-None-Match: {cachedEtag}\r\n";
+                await serverStream.WriteAsync(Encoding.ASCII.GetBytes(ifNoneMatch)).ConfigureAwait(false);
+                logger.Log($"Sent If-None-Match for {uri}: {cachedEtag}");
+            }
+            
             // End headers
             await serverStream.WriteAsync(Encoding.ASCII.GetBytes("\r\n")).ConfigureAwait(false);
 
@@ -215,17 +223,29 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             int r;
             while ((r = await serverStream.ReadAsync(respBuffer, 0, respBuffer.Length).ConfigureAwait(false)) > 0)
             {
-                await clientStream.WriteAsync(respBuffer, 0, r).ConfigureAwait(false);
                 ms.Write(respBuffer, 0, r);
             }
 
             byte[] fullResponse = ms.ToArray();
-
-            // If GET, add to cache (simple policy)
+            string responseText = Encoding.ASCII.GetString(fullResponse);
+            
+            // Cache content have not changed
+            if (responseText.StartsWith("HTTP/1.1 304"))
+            {
+                
+                await clientStream.WriteAsync(cachedResponse!, 0, cachedResponse!.Length).ConfigureAwait(false);
+                logger.Log($"ETag cache HIT (304 Not Modified): {uri}");
+                return;
+            }
+            // Sending a response from server to client
+            await clientStream.WriteAsync(fullResponse, 0, fullResponse.Length).ConfigureAwait(false);
+            
+            // Add to Cache
+            string? newEtag = ExtractETag(responseText);
             if (cacheKey != null)
             {
-                cache.Add(cacheKey, fullResponse);
-                logger.Log($"Cached {cacheKey}");
+                cache.Add(cacheKey, fullResponse, newEtag);
+                logger.Log($"Cached {uri} with ETag={newEtag ?? "none"}");
             }
 
             logger.Log($"Proxied {method} {uri} for {clientEndpoint} -> {hostname}:{port}");
@@ -353,5 +373,16 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
         byte[] buffer = Encoding.ASCII.GetBytes(response);
         await client.GetStream().WriteAsync(buffer, 0, buffer.Length);
         client.Close();
+    }
+    
+    private static string? ExtractETag(string httpResponse)
+    {
+        var lines = httpResponse.Split("\r\n");
+        foreach (var line in lines)
+        {
+            if (line.StartsWith("ETag:", StringComparison.OrdinalIgnoreCase))
+                return line.Substring(5).Trim();
+        }
+        return null;
     }
 }
