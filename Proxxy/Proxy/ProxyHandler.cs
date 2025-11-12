@@ -181,32 +181,35 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
                 string headerLine = $"{name}: {value}\r\n";
                 await serverStream.WriteAsync(Encoding.ASCII.GetBytes(headerLine)).ConfigureAwait(false);
             }
-
-            // Send if-none-match with ETag to server
+            
             if (cachedEtag != null)
             {
+                // Send if-none-match with ETag to server
                 string ifNoneMatch = $"If-None-Match: {cachedEtag}\r\n";
                 await serverStream.WriteAsync(Encoding.ASCII.GetBytes(ifNoneMatch)).ConfigureAwait(false);
                 logger.Log($"Sent If-None-Match for {uri}: {cachedEtag}");
+                // End headers
+                await serverStream.WriteAsync(Encoding.ASCII.GetBytes("\r\n")).ConfigureAwait(false);
             }
-
-            // End headers
-            await serverStream.WriteAsync(Encoding.ASCII.GetBytes("\r\n")).ConfigureAwait(false);
-
-            // If there is a body -> read from client and forward
-            if (int.TryParse(GetHeaderValue(headers, "Content-Length"), out int contentLength) && contentLength > 0)
+            else
             {
-                char[] buffer = new char[8192];
-                int remaining = contentLength;
-                var sw = new StreamWriter(serverStream, Encoding.ASCII, 8192, leaveOpen: true) { AutoFlush = true };
-                while (remaining > 0)
+                // End headers
+                await serverStream.WriteAsync(Encoding.ASCII.GetBytes("\r\n")).ConfigureAwait(false);
+                // If there is a body -> read from client and forward
+                if (int.TryParse(GetHeaderValue(headers, "Content-Length"), out int contentLength) && contentLength > 0)
                 {
-                    int toRead = Math.Min(buffer.Length, remaining);
-                    int read = await clientReader.ReadAsync(buffer, 0, toRead).ConfigureAwait(false);
-                    if (read == 0) break;
-                    byte[] bytes = Encoding.ASCII.GetBytes(buffer, 0, read);
-                    await serverStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
-                    remaining -= read;
+                    char[] buffer = new char[8192];
+                    int remaining = contentLength;
+                    var sw = new StreamWriter(serverStream, Encoding.ASCII, 8192, leaveOpen: true) { AutoFlush = true };
+                    while (remaining > 0)
+                    {
+                        int toRead = Math.Min(buffer.Length, remaining);
+                        int read = await clientReader.ReadAsync(buffer, 0, toRead).ConfigureAwait(false);
+                        if (read == 0) break;
+                        byte[] bytes = Encoding.ASCII.GetBytes(buffer, 0, read);
+                        await serverStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+                        remaining -= read;
+                    }
                 }
             }
 
@@ -223,7 +226,7 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             string responseText = Encoding.ASCII.GetString(fullResponse);
 
             // Cache content have not changed
-            if (responseText.StartsWith("HTTP/1.1 304"))
+            if (cachedEtag != null && responseText.StartsWith("HTTP/1.1 304"))
             {
                 await clientStream.WriteAsync(cachedResponse!, 0, cachedResponse!.Length).ConfigureAwait(false);
                 logger.Log($"ETag cache HIT (304 Not Modified): {uri}");
@@ -233,12 +236,15 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             // Sending a response from server to client
             await clientStream.WriteAsync(fullResponse, 0, fullResponse.Length).ConfigureAwait(false);
 
-            // Add to Cache
+            // Add to Cache or Update
             string? newEtag = ExtractETag(responseText);
             if (cacheKey != null)
             {
                 cache.Add(cacheKey, fullResponse, newEtag);
-                logger.Log($"Cached {uri} with ETag={newEtag ?? "none"}");
+
+                logger.Log(cachedEtag != null
+                    ? $"Cached {uri} UPDATED with ETag={newEtag ?? "none"}"
+                    : $"Cached {uri} ADDED with ETag={newEtag ?? "none"}");
             }
 
             logger.Log($"Proxied {method} {uri} for {clientEndpoint} -> {hostname}:{port}");
