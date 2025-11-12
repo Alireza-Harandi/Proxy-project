@@ -15,6 +15,7 @@ abstract class Program
         listener.Start();
         Console.WriteLine($"[+] Proxy server started on port {port}");
 
+        var rateLimiter = new RateLimiter(maxRequests: 10, window: TimeSpan.FromSeconds(20));
         var cache = new CacheManager(maxEntries: 50);
         var filter = new FilterManager("blacklist.txt");
         var logger = new Logger("proxy.log");
@@ -27,7 +28,7 @@ abstract class Program
                 // Fire-and-forget handler, so server keeps accepting
                 _ = Task.Run(async () =>
                 {
-                    var handler = new ProxyHandler(cache, filter, logger);
+                    var handler = new ProxyHandler(cache, filter, logger, rateLimiter);
                     await handler.HandleClientAsync(client);
                 });
             }
