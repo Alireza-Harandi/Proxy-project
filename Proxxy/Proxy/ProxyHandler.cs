@@ -434,4 +434,28 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
 
 
     // [NEW] Statistics page sender
+    
+    private async Task SendStatsPageAsync(NetworkStream stream)
+    {
+        string html;
+        lock (_statsLock)
+        {
+            html = $"""
+                    <html><body style='font-family:Segoe UI, sans-serif; margin:20px;'>
+                    <h2>Proxy Statistics</h2>
+                    <ul>
+                    <li><b>Total Requests:</b> {_totalRequests}</li>
+                    <li><b>Cache Hits:</b> {_cacheHits}</li>
+                    <li><b>Blocked Requests:</b> {_blockedRequests}</li>
+                    <li><b>Active Clients:</b> {_activeClients}</li>
+                    </ul>
+                    <p>Updated: {DateTime.Now:yyyy-MM-dd HH:mm:ss}</p>
+                    </body></html>
+                    """;
+        }
+
+        string header = $"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {Encoding.UTF8.GetByteCount(html)}\r\nConnection: close\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(header));
+        await stream.WriteAsync(Encoding.UTF8.GetBytes(html));
+    }
 }
