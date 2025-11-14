@@ -3,9 +3,16 @@ using System.Text;
 
 namespace Proxy;
 
-public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logger, RateLimiter rateLimiter)
+public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logger, RateLimiter rateLimiter, StatisticsManager statisticsManager)
 {
     private const int BufferSize = 8192;
+
+    // [NEW]
+    private static int _totalRequests = 0;
+    private static int _cacheHits = 0;
+    private static int _blockedRequests = 0;
+    private static int _activeClients = 0;
+    private static readonly object _statsLock = new();
 
     public async Task HandleClientAsync(TcpClient client)
     {
@@ -19,6 +26,8 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             return;
         }
 
+        Interlocked.Increment(ref _activeClients); // [NEW]
+        
         using (client)
         {
             try
@@ -27,29 +36,53 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
                 clientStream.ReadTimeout = 30_000;
                 clientStream.WriteTimeout = 30_000;
 
-                // Read full request headers from client
                 var reader = new StreamReader(clientStream, Encoding.ASCII, false, 8192, leaveOpen: true);
-                //GET http://example.com/path HTTP/1.1
-                //CONNECT www.google.com:443 HTTP/1.1
-                string? requestLine = await reader.ReadLineAsync().ConfigureAwait(false);
-                if (string.IsNullOrEmpty(requestLine))
-                    return;
 
-                // Read headers
-                //(names[], values[])
-                var headers = await ReadHeadersAsync(reader).ConfigureAwait(false);
-
-                logger.Log($"{clientEndpoint} -> {requestLine}");
-                Console.WriteLine($"[>] {clientEndpoint} : {requestLine}");
-
-                if (requestLine.StartsWith("CONNECT", StringComparison.OrdinalIgnoreCase))
+                // [NEW] Keep-Alive loop
+                bool keepAlive = true;
+                while (keepAlive)
                 {
-                    await HandleConnectAsync(requestLine, clientStream, clientEndpoint).ConfigureAwait(false);
-                }
-                else
-                {
-                    await HandleHttpRequestAsync(requestLine, headers, clientStream, reader, clientEndpoint)
-                        .ConfigureAwait(false);
+                    // Read full request headers from client
+                    string? requestLine = await reader.ReadLineAsync().ConfigureAwait(false);
+                    if (string.IsNullOrEmpty(requestLine))
+                        break;
+
+                    var headers = await ReadHeadersAsync(reader).ConfigureAwait(false);
+                    Interlocked.Increment(ref _totalRequests); // [NEW]
+
+                    logger.Log($"{clientEndpoint} -> {requestLine}");
+                    Console.WriteLine($"[>] {clientEndpoint} : {requestLine}");
+
+                    // [NEW] Statistics page endpoint
+                    if (requestLine.StartsWith("GET /proxy-stats", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await SendStatsPageAsync(clientStream);
+                        break;
+                    }
+                    
+                    // [NEW] Detect statistics page
+                    if (requestLine.IndexOf("proxy-stats", StringComparison.OrdinalIgnoreCase) >= 0
+                        || GetHeaderValue(headers, "Host")?.Equals("proxy-stats", StringComparison.OrdinalIgnoreCase) == true)
+                    {
+                        await SendStatsPageAsync(clientStream);
+                        return;
+                    }
+
+
+                    if (requestLine.StartsWith("CONNECT", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await HandleConnectAsync(requestLine, clientStream, clientEndpoint).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await HandleHttpRequestAsync(requestLine, headers, clientStream, reader, clientEndpoint)
+                            .ConfigureAwait(false);
+                    }
+
+                    string? connectionHeader = GetHeaderValue(headers, "Connection"); // [NEW]
+                    keepAlive = connectionHeader?.Equals("keep-alive", StringComparison.OrdinalIgnoreCase) ?? false;
+                    if (!keepAlive)
+                        break;
                 }
             }
             catch (Exception ex)
@@ -57,6 +90,8 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
                 logger.Log($"Error handling client {clientEndpoint}: {ex.Message}");
             }
         }
+
+        Interlocked.Decrement(ref _activeClients); // [NEW]
     }
 
     private static async Task<(string[] names, string[] values)> ReadHeadersAsync(StreamReader reader)
@@ -91,12 +126,9 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
         string uri = parts[1]; // absolute URI or absolute path
         string version = parts[2];
 
-        // Get host from header or absolute URI
         string? host = GetHeaderValue(headers, "Host");
         if (string.IsNullOrEmpty(host))
         {
-            // if uri is absolute
-            //GET http://example.com/index.html HTTP/1.1
             if (uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
             {
                 try
@@ -106,42 +138,60 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
                 }
                 catch
                 {
-                    // ignored
                 }
             }
         }
 
         if (string.IsNullOrEmpty(host))
         {
-            // cannot get host
             var bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
             await clientStream.WriteAsync(Encoding.ASCII.GetBytes(bad), 0, bad.Length).ConfigureAwait(false);
             return;
         }
 
-        // check filtering
         string hostOnly = host.Split(':')[0];
         if (filter.IsBlocked(hostOnly))
         {
             var resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
             await clientStream.WriteAsync(Encoding.ASCII.GetBytes(resp), 0, resp.Length).ConfigureAwait(false);
             logger.Log($"Blocked {method} {uri} from {clientEndpoint}");
+            Interlocked.Increment(ref _blockedRequests); // [NEW]
             return;
         }
 
-        // check cache and get ETag if exists
-        string? cacheKey = method.Equals("GET", StringComparison.OrdinalIgnoreCase) ? uri : null;
+        string[] hp = host.Split(':', 2);
+        string hostname = hp[0];
+        int port = hp.Length > 1 && int.TryParse(hp[1], out int parsed) ? parsed : 80;
+
+// Normalize path
+        string path = uri;
+        if (uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var u = new Uri(uri);
+                path = u.PathAndQuery;
+            }
+            catch
+            {
+                // ignore
+            }
+        }
+
+// Build normalized cache key   <-- این بخش جدید است و بدون ارور
+        string cacheKey = $"{hostname}:{port}{path}";
         string? cachedEtag = null;
         byte[]? cachedResponse = null;
         if (cacheKey != null && cache.TryGet(cacheKey, out cachedResponse, out cachedEtag))
         {
             logger.Log($"Cache entry found for {uri} with ETag={cachedEtag ?? "none"}");
+            Interlocked.Increment(ref _cacheHits); // [NEW]
         }
 
-        // Resolve host and port
-        string[] hp = host.Split(':', 2);
-        string hostname = hp[0];
-        int port = hp.Length > 1 && int.TryParse(hp[1], out int parsed) ? parsed : 80;
+        hp = host.Split(':', 2);
+        hostname = hp[0];
+         port = hp.Length > 1 && int.TryParse(hp[1], out int parsedPort) ? parsedPort : 80;
 
         try
         {
@@ -149,12 +199,10 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             await server.ConnectAsync(hostname, port).ConfigureAwait(false);
             using NetworkStream serverStream = server.GetStream();
 
-            // Create request to send to server
-            string path = uri;
+            path = uri;
             if (uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
                 uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             {
-                // client sent absolute URI -> relative path
                 try
                 {
                     var u = new Uri(uri);
@@ -162,14 +210,12 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
                 }
                 catch
                 {
-                    // ignored
                 }
             }
 
             string forwardRequestLine = $"{method} {path} {version}\r\n";
             await serverStream.WriteAsync(Encoding.ASCII.GetBytes(forwardRequestLine)).ConfigureAwait(false);
 
-            // Forward headers
             for (int i = 0; i < headers.names.Length; i++)
             {
                 string name = headers.names[i];
@@ -186,35 +232,31 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
 
             if (cachedEtag != null)
             {
-                // Send if-none-match with ETag to server
-                string ifNoneMatch = $"If-None-Match: {cachedEtag}\r\n";
-                await serverStream.WriteAsync(Encoding.ASCII.GetBytes(ifNoneMatch)).ConfigureAwait(false);
-                logger.Log($"Sent If-None-Match for {uri}: {cachedEtag}");
-                // End headers
-                await serverStream.WriteAsync(Encoding.ASCII.GetBytes("\r\n")).ConfigureAwait(false);
+                string ifNoneMatchHeader = $"If-None-Match: {cachedEtag}\r\n";
+                await serverStream.WriteAsync(Encoding.ASCII.GetBytes(ifNoneMatchHeader)).ConfigureAwait(false);
             }
-            else
+
+// پایان هدرها — خیلی مهم
+            await serverStream.WriteAsync(Encoding.ASCII.GetBytes("\r\n")).ConfigureAwait(false);
+
+// اگر body داشت، فقط زمانی بفرست که cachedEtag == null باشد
+            if (cachedEtag == null &&
+                int.TryParse(GetHeaderValue(headers, "Content-Length"), out int contentLength) &&
+                contentLength > 0)
             {
-                // End headers
-                await serverStream.WriteAsync(Encoding.ASCII.GetBytes("\r\n")).ConfigureAwait(false);
-                // If there is a body -> read from client and forward
-                if (int.TryParse(GetHeaderValue(headers, "Content-Length"), out int contentLength) && contentLength > 0)
+                char[] buffer = new char[8192];
+                int remaining = contentLength;
+                while (remaining > 0)
                 {
-                    char[] buffer = new char[8192];
-                    int remaining = contentLength;
-                    while (remaining > 0)
-                    {
-                        int toRead = Math.Min(buffer.Length, remaining);
-                        int read = await clientReader.ReadAsync(buffer, 0, toRead).ConfigureAwait(false);
-                        if (read == 0) break;
-                        byte[] bytes = Encoding.ASCII.GetBytes(buffer, 0, read);
-                        await serverStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
-                        remaining -= read;
-                    }
+                    int toRead = Math.Min(buffer.Length, remaining);
+                    int read = await clientReader.ReadAsync(buffer, 0, toRead).ConfigureAwait(false);
+                    if (read == 0) break;
+                    byte[] bytes = Encoding.ASCII.GetBytes(buffer, 0, read);
+                    await serverStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+                    remaining -= read;
                 }
             }
 
-            // Read from serverStream until server closes or timeout
             using var ms = new MemoryStream();
             byte[] respBuffer = new byte[BufferSize];
             int r;
@@ -226,7 +268,6 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             byte[] fullResponse = ms.ToArray();
             string responseText = Encoding.ASCII.GetString(fullResponse);
 
-            // Cache content have not changed
             if (cachedEtag != null && responseText.StartsWith("HTTP/1.1 304"))
             {
                 await clientStream.WriteAsync(cachedResponse!, 0, cachedResponse!.Length).ConfigureAwait(false);
@@ -234,10 +275,8 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
                 return;
             }
 
-            // Sending a response from server to client
             await clientStream.WriteAsync(fullResponse, 0, fullResponse.Length).ConfigureAwait(false);
 
-            // Add to Cache or Update
             string? newEtag = ExtractETag(responseText);
             if (cacheKey != null)
             {
@@ -260,7 +299,6 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             }
             catch
             {
-                // ignored
             }
         }
     }
@@ -278,7 +316,6 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
 
     private async Task HandleConnectAsync(string requestLine, NetworkStream clientStream, string clientEndpoint)
     {
-        // Example requestLine: "CONNECT www.google.com:443 HTTP/1.1"
         string[] parts = requestLine.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 2)
         {
@@ -296,6 +333,7 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             byte[] respBytes = Encoding.ASCII.GetBytes(resp);
             await clientStream.WriteAsync(respBytes, 0, respBytes.Length).ConfigureAwait(false);
             logger.Log($"Blocked CONNECT to {host}:{port} from {clientEndpoint}");
+            Interlocked.Increment(ref _blockedRequests); // [NEW]
             return;
         }
 
@@ -330,7 +368,6 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
             }
             catch
             {
-                // ignored
             }
         }
         finally
@@ -359,7 +396,6 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
         }
         catch (Exception)
         {
-            // ignored
         }
     }
 
@@ -378,13 +414,24 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
 
     private static string? ExtractETag(string httpResponse)
     {
-        var lines = httpResponse.Split("\r\n");
-        foreach (var line in lines)
-        {
-            if (line.StartsWith("ETag:", StringComparison.OrdinalIgnoreCase))
-                return line.Substring(5).Trim();
-        }
+        var headersEnd = httpResponse.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+        if (headersEnd < 0) return null;
 
+        var headers = httpResponse.Substring(0, headersEnd)
+            .Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+
+        foreach (var h in headers)
+        {
+            if (h.StartsWith("ETag", StringComparison.OrdinalIgnoreCase))
+            {
+                int idx = h.IndexOf(':');
+                if (idx > 0)
+                    return h.Substring(idx + 1).Trim();
+            }
+        }
         return null;
     }
+
+
+    // [NEW] Statistics page sender
 }
