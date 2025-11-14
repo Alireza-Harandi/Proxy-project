@@ -427,6 +427,7 @@ public class ProxyHandler(CacheManager cache, FilterManager filter, Logger logge
                 int idx = h.IndexOf(':');
                 if (idx > 0)
                     return h.Substring(idx + 1).Trim();
+                
             }
         }
         return null;
