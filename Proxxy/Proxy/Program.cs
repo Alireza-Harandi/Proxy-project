@@ -8,7 +8,7 @@ abstract class Program
     public static async Task Main(string[] args)
     {
         int port = 8080;
-        if (args.Length > 0 && int.TryParse(args[0], out int p)) 
+        if (args.Length > 0 && int.TryParse(args[0], out int p))
             port = p;
 
         TcpListener listener = new TcpListener(IPAddress.Any, port);
@@ -19,17 +19,25 @@ abstract class Program
         var cache = new CacheManager(maxEntries: 50);
         var filter = new FilterManager("blacklist.txt");
         var logger = new Logger("proxy.log");
+        var stats = new StatisticsManager();
 
         while (true)
         {
             try
             {
                 TcpClient client = await listener.AcceptTcpClientAsync();
-                // Fire-and-forget handler, so server keeps accepting
                 _ = Task.Run(async () =>
                 {
-                    var handler = new ProxyHandler(cache, filter, logger, rateLimiter);
-                    await handler.HandleClientAsync(client);
+                    stats.IncrementActiveClients();
+                    try
+                    {
+                        var handler = new ProxyHandler(cache, filter, logger, rateLimiter, stats);
+                        await handler.HandleClientAsync(client);
+                    }
+                    finally
+                    {
+                        stats.DecrementActiveClients();
+                    }
                 });
             }
             catch (Exception ex)
