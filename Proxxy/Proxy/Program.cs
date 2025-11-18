@@ -36,7 +36,7 @@ abstract class Program
                     }
                     finally
                     {
-                        stats.DecrementActiveClients();
+                       
                     }
                 });
             }
