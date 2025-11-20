@@ -3,30 +3,10 @@ using System.Text;
 
 namespace Proxy;
 
-public class ProxyHandler
+public class ProxyHandler(CacheManager cache, FilterManager filter,
+    Logger logger, RateLimiter rateLimiter, StatisticsManager statisticsManager)
 {
-    private readonly CacheManager cache;
-    private readonly FilterManager filter;
-    private readonly Logger logger;
-    private readonly RateLimiter rateLimiter;
-    private readonly StatisticsManager statisticsManager;
-
     private const int BufferSize = 8192;
-
-    private static int _totalRequests = 0;
-    private static int _cacheHits = 0;
-    private static int _blockedRequests = 0;
-    private static int _activeClients = 0;
-    private static readonly object _statsLock = new();
-
-    public ProxyHandler(CacheManager cache, FilterManager filter, Logger logger, RateLimiter rateLimiter, StatisticsManager statisticsManager)
-    {
-        this.cache = cache;
-        this.filter = filter;
-        this.logger = logger;
-        this.rateLimiter = rateLimiter;
-        this.statisticsManager = statisticsManager;
-    }
 
     public async Task HandleClientAsync(TcpClient client)
     {
@@ -37,8 +17,6 @@ public class ProxyHandler
             await SendRateLimitExceededAsync(client);
             return;
         }
-
-        Interlocked.Increment(ref _activeClients);
 
         using (client)
         {
@@ -51,17 +29,17 @@ public class ProxyHandler
                 bool keepAlive = true;
                 while (keepAlive)
                 {
-                    // Read request line + headers as raw bytes (until \r\n\r\n)
+                    // read request line + headers raw (to find \r\n\r\n)
                     var (requestLine, headers) = await ReadRequestLineAndHeadersAsync(clientStream).ConfigureAwait(false);
                     if (string.IsNullOrEmpty(requestLine))
                         break;
 
-                    Interlocked.Increment(ref _totalRequests);
+                    statisticsManager.IncrementTotalRequests();
 
                     logger.Log($"{clientEndpoint} -> {requestLine}");
                     Console.WriteLine($"[>] {clientEndpoint} : {requestLine}");
 
-                    // stats page
+                    // stats page request
                     if (requestLine.StartsWith("GET /proxy-stats", StringComparison.OrdinalIgnoreCase) ||
                         requestLine.IndexOf("proxy-stats", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         GetHeaderValue(headers, "Host")?.Equals("proxy-stats", StringComparison.OrdinalIgnoreCase) == true)
@@ -79,7 +57,7 @@ public class ProxyHandler
                         await HandleHttpRequestAsync(requestLine, headers, clientStream, clientEndpoint).ConfigureAwait(false);
                     }
 
-                    // decide keep-alive: HTTP/1.1 default keep-alive unless Connection: close
+                    // check if client wants to close
                     string? connectionHeader = GetHeaderValue(headers, "Connection");
                     keepAlive = !string.Equals(connectionHeader, "close", StringComparison.OrdinalIgnoreCase);
                     if (!keepAlive) break;
@@ -90,40 +68,37 @@ public class ProxyHandler
                 logger.Log($"Error handling client {clientEndpoint}: {ex.Message}");
             }
         }
-
-        Interlocked.Decrement(ref _activeClients);
     }
 
-    // Reads until \r\n\r\n and returns request-line + headers tuple
+    // read requestLine, headers
     private static async Task<(string requestLine, (string[] names, string[] values) headers)> ReadRequestLineAndHeadersAsync(NetworkStream stream)
     {
         var buffer = new byte[4096];
         using var ms = new MemoryStream();
-        int read;
-        // Read until we find \r\n\r\n
+        // until find \r\n\r\n
         while (true)
         {
-            read = await stream.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
+            var read = await stream.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
             if (read <= 0)
                 break;
             ms.Write(buffer, 0, read);
 
-            // check if headers ended
+            // check if headers ended (double crlf)
             var arr = ms.ToArray();
-            if (IndexOfDoubleCRLF(arr) >= 0)
+            if (IndexOfDoubleCrlf(arr) >= 0)
                 break;
 
-            // if headers size grows too large, bail
-            if (ms.Length > 64 * 1024) // 64KB header limit
+            // if headers size too large(64KB) -> limit
+            if (ms.Length > 64 * 1024)
                 break;
         }
 
         var all = ms.ToArray();
-        int hdrEnd = IndexOfDoubleCRLF(all);
+        int hdrEnd = IndexOfDoubleCrlf(all);
         if (hdrEnd < 0)
             return (string.Empty, (Array.Empty<string>(), Array.Empty<string>()));
 
-        // header bytes include the \r\n\r\n
+        // extract header text
         var headerBytes = new byte[hdrEnd + 4];
         Array.Copy(all, 0, headerBytes, 0, headerBytes.Length);
 
@@ -133,6 +108,7 @@ public class ProxyHandler
         if (lines.Length == 0)
             return (string.Empty, (Array.Empty<string>(), Array.Empty<string>()));
 
+        // parse headers
         string requestLine = lines[0];
         var names = new List<string>();
         var values = new List<string>();
@@ -151,7 +127,7 @@ public class ProxyHandler
         return (requestLine, (names.ToArray(), values.ToArray()));
     }
 
-    private static int IndexOfDoubleCRLF(byte[] arr)
+    private static int IndexOfDoubleCrlf(byte[] arr)
     {
         for (int i = 0; i < arr.Length - 3; i++)
         {
@@ -160,12 +136,11 @@ public class ProxyHandler
         }
         return -1;
     }
-
-    // ========== Main HTTP handler ==========
+    
     private async Task HandleHttpRequestAsync(string requestLine, (string[] names, string[] values) headers,
         NetworkStream clientStream, string clientEndpoint)
     {
-        // Parse request-line
+        // parse requestLine
         string[] parts = requestLine.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 3) return;
 
@@ -173,14 +148,21 @@ public class ProxyHandler
         string uri = parts[1];
         string version = parts[2];
 
-        // Determine host
+        // determine host
         string? host = GetHeaderValue(headers, "Host");
         if (string.IsNullOrEmpty(host))
         {
             if (uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
             {
-                try { var u = new Uri(uri); host = u.Host + (u.IsDefaultPort ? "" : $":{u.Port}"); }
-                catch { }
+                try
+                {
+                    var u = new Uri(uri);
+                    host = u.Host + (u.IsDefaultPort ? "" : $":{u.Port}");
+                }
+                catch
+                {
+                    // ignored
+                }
             }
         }
         if (string.IsNullOrEmpty(host))
@@ -190,18 +172,18 @@ public class ProxyHandler
             return;
         }
 
-        // Blocklist
+        // check blocklist
         string hostOnly = host.Split(':')[0];
         if (filter.IsBlocked(hostOnly))
         {
             var resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
             await clientStream.WriteAsync(Encoding.ASCII.GetBytes(resp)).ConfigureAwait(false);
             logger.Log($"Blocked {method} {uri} from {clientEndpoint}");
-            Interlocked.Increment(ref _blockedRequests);
+            statisticsManager.IncrementBlockedRequests();
             return;
         }
 
-        // parse host/port
+        // parse host, port
         string[] hp = host.Split(':', 2);
         string hostname = hp[0];
         int port = hp.Length > 1 && int.TryParse(hp[1], out int parsed) ? parsed : 80;
@@ -215,21 +197,24 @@ public class ProxyHandler
                 : new Uri($"http://{host}{uri}");
             path = string.IsNullOrEmpty(u.PathAndQuery) ? "/" : u.PathAndQuery;
         }
-        catch { path = uri; }
+        catch
+        {
+            path = uri;
+        }
 
-        // cache key normalization (lowercase host, remove default port 80)
+        // normalize cache key (lowercase host)
         string cacheKey = $"{method.ToUpperInvariant()}:{hostname.ToLowerInvariant()}:{port}{path}";
 
-        // try cache (only GET)
+        // check cache (GET)
         byte[]? cachedResponse = null;
         string? cachedEtag = null;
         if (method.Equals("GET", StringComparison.OrdinalIgnoreCase))
         {
             if (cache.TryGet(cacheKey, out cachedResponse, out cachedEtag))
             {
-                if (cachedResponse != null && cachedResponse.Length > 0)
+                if (cachedResponse is { Length: > 0 })
                 {
-                    Interlocked.Increment(ref _cacheHits);
+                    statisticsManager.IncrementCacheHits();
                     logger.Log($"CACHE HIT → {cacheKey}");
                     await clientStream.WriteAsync(cachedResponse).ConfigureAwait(false);
                     return;
@@ -237,19 +222,18 @@ public class ProxyHandler
             }
         }
 
-        // connect to upstream
+        // connect to server
         using TcpClient server = new TcpClient();
         try
         {
             await server.ConnectAsync(hostname, port).ConfigureAwait(false);
             using NetworkStream serverStream = server.GetStream();
 
-            // Build and forward request-line and headers
-            // Start with request line
+            // forward requestLine
             string forwardRequestLine = $"{method} {path} {version}\r\n";
             await serverStream.WriteAsync(Encoding.ASCII.GetBytes(forwardRequestLine)).ConfigureAwait(false);
 
-            // forward headers except hop-by-hop; we will always send Connection: close
+            // copy headers to server
             for (int i = 0; i < headers.names.Length; i++)
             {
                 string name = headers.names[i];
@@ -258,24 +242,22 @@ public class ProxyHandler
                 if (string.Equals(name, "Proxy-Connection", StringComparison.OrdinalIgnoreCase))
                     continue;
                 if (string.Equals(name, "Connection", StringComparison.OrdinalIgnoreCase))
-                    continue; // skip — we'll send close explicitly
-
-                // forward Host as-is, others forwarded
+                    continue; // skip we'll send close explicitly
+                
                 string headerLine = $"{name}: {value}\r\n";
                 await serverStream.WriteAsync(Encoding.ASCII.GetBytes(headerLine)).ConfigureAwait(false);
             }
 
-            // Attach If-None-Match if we have cached etag
+            // add if-none-match if we have etag
             if (!string.IsNullOrEmpty(cachedEtag))
             {
                 string ifNoneMatchHeader = $"If-None-Match: {cachedEtag}\r\n";
                 await serverStream.WriteAsync(Encoding.ASCII.GetBytes(ifNoneMatchHeader)).ConfigureAwait(false);
             }
-
-            // enforce closing server-side so we can reliably read until EOF
+            
             await serverStream.WriteAsync(Encoding.ASCII.GetBytes("Connection: close\r\n\r\n")).ConfigureAwait(false);
 
-            // If there is a request body (Content-Length present), forward it (read raw bytes from client)
+            // forward body if exists
             if (int.TryParse(GetHeaderValue(headers, "Content-Length"), out int contentLength) && contentLength > 0)
             {
                 var remaining = contentLength;
@@ -290,11 +272,11 @@ public class ProxyHandler
                 }
             }
 
-            // ---------- Read response headers from server (raw) ----------
+            // read response headers from server
             var (respHeaderBytes, respHeadersText) = await ReadResponseHeadersAsync(serverStream).ConfigureAwait(false);
-            if (respHeaderBytes == null)
+            if (respHeaderBytes is not { Length: > 0 })
             {
-                // error reading headers — send 502
+                // error reading headers
                 var b = Encoding.ASCII.GetBytes("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
                 await clientStream.WriteAsync(b).ConfigureAwait(false);
                 return;
@@ -316,7 +298,7 @@ public class ProxyHandler
                 }
             }
 
-            // determine how to read body
+            // read response body (fixed or chunked)    
             byte[] bodyBytes;
             if (respHeaderDict.TryGetValue("Content-Length", out string? clv) && int.TryParse(clv, out int contentLen))
             {
@@ -328,7 +310,7 @@ public class ProxyHandler
             }
             else
             {
-                // no content-length and not chunked: read until server closes (since we sent Connection: close)
+                // read until close
                 using var bodyMs = new MemoryStream();
                 var buf = new byte[BufferSize];
                 int rr;
@@ -338,11 +320,10 @@ public class ProxyHandler
                 }
                 bodyBytes = bodyMs.ToArray();
             }
-
-            // construct fullResponse = headers + body
+            
             byte[] fullResponse = Combine(respHeaderBytes, bodyBytes);
 
-            // If server returned 304 and we had cached => serve cached
+            // 304 -> serve from cache
             if (!string.IsNullOrEmpty(cachedEtag) && statusLine.StartsWith("HTTP/1.1 304"))
             {
                 logger.Log($"ETag 304 -> serve cached for {cacheKey}");
@@ -356,7 +337,7 @@ public class ProxyHandler
             // write response to client
             await clientStream.WriteAsync(fullResponse).ConfigureAwait(false);
 
-            // cache: only cache GET and 200 responses and not explicit no-store/no-cache
+            // save to cache
             if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && statusLine.StartsWith("HTTP/1.1 200"))
             {
                 bool noStore = false;
@@ -386,11 +367,14 @@ public class ProxyHandler
                 var resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
                 await clientStream.WriteAsync(Encoding.ASCII.GetBytes(resp)).ConfigureAwait(false);
             }
-            catch { }
+            catch
+            {
+                // ignored
+            }
         }
     }
 
-    // helper: combine two byte arrays
+    // combine two byte arrays
     private static byte[] Combine(byte[] a, byte[] b)
     {
         byte[] res = new byte[a.Length + b.Length];
@@ -404,37 +388,28 @@ public class ProxyHandler
     {
         var buf = new byte[4096];
         using var ms = new MemoryStream();
-        int r;
         while (true)
         {
-            r = await serverStream.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false);
+            var r = await serverStream.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false);
             if (r <= 0) break;
             ms.Write(buf, 0, r);
             var arr = ms.ToArray();
-            int idx = IndexOfDoubleCRLF(arr);
-            if (idx >= 0)
-            {
-                int hdrLen = idx + 4;
-                var headerBytes = new byte[hdrLen];
-                Array.Copy(arr, 0, headerBytes, 0, hdrLen);
-                string headerText = Encoding.ASCII.GetString(headerBytes);
-                int leftoverLen = (int)ms.Length - hdrLen;
-                byte[] leftover = new byte[leftoverLen];
-                if (leftoverLen > 0) Array.Copy(arr, hdrLen, leftover, 0, leftoverLen);
-
-              break;
-            }
-            if (ms.Length > 256 * 1024) // too large headers
+            int idx = IndexOfDoubleCrlf(arr);
+            if (idx >= 0) break;
+            // too large headers
+            if (ms.Length > 256 * 1024)
                 break;
         }
 
-        // fallback: convert to string
+        // convert to string
         var final = ms.ToArray();
-        string txt = Encoding.ASCII.GetString(final);
+        if (final.Length == 0) 
+            return (Array.Empty<byte>(), string.Empty);
+        var txt = Encoding.ASCII.GetString(final);
         return (final, txt);
     }
 
-    // Read fixed number of bytes (used when Content-Length provided)
+    // read fixed number of bytes (when Content Length provided)
     private static async Task<byte[]> ReadFixedBytesAsync(NetworkStream stream, int count)
     {
         using var ms = new MemoryStream();
@@ -450,8 +425,8 @@ public class ProxyHandler
         }
         return ms.ToArray();
     }
-
-    // Read chunked body from stream
+    
+    // read chunked body from stream
     private static async Task<byte[]> ReadChunkedBodyAsync(NetworkStream stream)
     {
         using var ms = new MemoryStream();
@@ -459,7 +434,7 @@ public class ProxyHandler
 
         while (true)
         {
-            // read chunk-size line
+            // read chunkSize line
             string? line = await reader.ReadLineAsync().ConfigureAwait(false);
             if (line == null) break;
             int semi = line.IndexOf(';');
@@ -469,7 +444,8 @@ public class ProxyHandler
             if (chunkSize == 0)
             {
                 // consume trailing headers after last chunk
-                while (!string.IsNullOrEmpty(await reader.ReadLineAsync().ConfigureAwait(false))) { }
+                while (!string.IsNullOrEmpty(await reader.ReadLineAsync().ConfigureAwait(false)))
+                { }
                 break;
             }
 
@@ -479,10 +455,8 @@ public class ProxyHandler
             {
                 int toRead = Math.Min(cbuf.Length, remaining);
                 int read = await reader.ReadAsync(cbuf, 0, toRead).ConfigureAwait(false);
-                if (read <= 0) break;
-                // convert chars back to bytes assuming ASCII for chunk body — **this is not ideal for binary content**
-                // To support binary chunked safely we'd need to read bytes not chars. Unfortunately StreamReader consumes bytes.
-                // For robustness, better approach is to read chunked using raw byte reads and parse CRLFs. For now, attempt to convert chars -> bytes using ASCII.
+                if (read <= 0) 
+                    break;
                 byte[] bytes = Encoding.ASCII.GetBytes(cbuf, 0, read);
                 await ms.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
                 remaining -= read;
@@ -495,7 +469,7 @@ public class ProxyHandler
         return ms.ToArray();
     }
 
-    // Helper to get header value
+    
     private static string? GetHeaderValue((string[] names, string[] values) headers, string key)
     {
         for (int i = 0; i < headers.names.Length; i++)
@@ -505,29 +479,7 @@ public class ProxyHandler
         }
         return null;
     }
-
-    // ETag extractor unchanged (works on header text)
-    private static string? ExtractETag(string httpResponse)
-    {
-        var headersEnd = httpResponse.IndexOf("\r\n\r\n", StringComparison.Ordinal);
-        if (headersEnd < 0) return null;
-
-        var headers = httpResponse.Substring(0, headersEnd)
-            .Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
-
-        foreach (var h in headers)
-        {
-            if (h.StartsWith("ETag", StringComparison.OrdinalIgnoreCase))
-            {
-                int idx = h.IndexOf(':');
-                if (idx > 0)
-                    return h.Substring(idx + 1).Trim();
-            }
-        }
-        return null;
-    }
-
-    // CONNECT handler unchanged (tunneling)
+    
     private async Task HandleConnectAsync(string requestLine, NetworkStream clientStream, string clientEndpoint)
     {
         string[] parts = requestLine.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
@@ -543,7 +495,7 @@ public class ProxyHandler
             var resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
             await clientStream.WriteAsync(Encoding.ASCII.GetBytes(resp)).ConfigureAwait(false);
             logger.Log($"Blocked CONNECT to {host}:{port} from {clientEndpoint}");
-            Interlocked.Increment(ref _blockedRequests);
+            statisticsManager.IncrementBlockedRequests();
             return;
         }
 
@@ -574,15 +526,17 @@ public class ProxyHandler
                 var resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
                 await clientStream.WriteAsync(Encoding.ASCII.GetBytes(resp)).ConfigureAwait(false);
             }
-            catch { }
+            catch
+            {
+                // ignored
+            }
         }
         finally
         {
             server.Close();
         }
     }
-
-    // stream relay
+    
     private async Task RelayStreamsAsync(NetworkStream input, NetworkStream output, CancellationToken ct)
     {
         byte[] buffer = new byte[BufferSize];
@@ -595,9 +549,10 @@ public class ProxyHandler
                 await output.WriteAsync(buffer, 0, read, ct).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException) { }
-        catch (IOException) { }
-        catch (Exception) { }
+        catch (Exception)
+        {
+            // ignored
+        }
     }
 
     private async Task SendRateLimitExceededAsync(TcpClient client)
@@ -615,22 +570,18 @@ public class ProxyHandler
 
     private async Task SendStatsPageAsync(NetworkStream stream)
     {
-        string html;
-        lock (_statsLock)
-        {
-            html = $"""
-                    <html><body style='font-family:Segoe UI, sans-serif; margin:20px;'>
-                    <h2>Proxy Statistics</h2>
-                    <ul>
-                    <li><b>Total Requests:</b> {_totalRequests}</li>
-                    <li><b>Cache Hits:</b> {_cacheHits}</li>
-                    <li><b>Blocked Requests:</b> {_blockedRequests}</li>
-                    <li><b>Active Clients:</b> {_activeClients}</li>
-                    </ul>
-                    <p>Updated: {DateTime.Now:yyyy-MM-dd HH:mm:ss}</p>
-                    </body></html>
-                    """;
-        }
+        string html = $"""
+                       <html><body style='font-family:Segoe UI, sans-serif; margin:20px;'>
+                       <h2>Proxy Statistics (Refactored)</h2>
+                       <ul>
+                       <li><b>Total Requests:</b> {statisticsManager.TotalRequests}</li>
+                       <li><b>Cache Hits:</b> {statisticsManager.CacheHits}</li>
+                       <li><b>Blocked Requests:</b> {statisticsManager.BlockedRequests}</li>
+                       <li><b>Active Clients:</b> {statisticsManager.ActiveClients}</li>
+                       </ul>
+                       <p>Updated: {DateTime.Now:yyyy-MM-dd HH:mm:ss}</p>
+                       </body></html>
+                       """;
 
         string header = $"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {Encoding.UTF8.GetByteCount(html)}\r\nConnection: close\r\n\r\n";
 

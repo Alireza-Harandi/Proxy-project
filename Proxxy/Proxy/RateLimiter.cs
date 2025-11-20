@@ -2,17 +2,11 @@
 
 namespace Proxy;
 
-public class RateLimiter
+public class RateLimiter(int maxRequests = 10, TimeSpan? window = null)
 {
-    private readonly int _maxRequests;
-    private readonly TimeSpan _window;
+    private readonly int _maxRequests = Math.Max(1, maxRequests);
+    private readonly TimeSpan _window = window ?? TimeSpan.FromSeconds(20);
     private readonly ConcurrentDictionary<string, Queue<DateTime>> _requestLogs = new();
-
-    public RateLimiter(int maxRequests = 10, TimeSpan? window = null)
-    {
-        _maxRequests = Math.Max(1, maxRequests);
-        _window = window ?? TimeSpan.FromSeconds(20);
-    }
 
     public bool IsAllowed(string ip)
     {

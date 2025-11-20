@@ -2,28 +2,21 @@ using System.Collections.Concurrent;
 
 namespace Proxy;
 
-public class CacheManager
+public class CacheManager(int maxEntries = 100)
 {
     private record CacheEntry(byte[] Data, string? ETag);
-
     private readonly ConcurrentDictionary<string, CacheEntry> _cache = new();
     private readonly LinkedList<string> _lruList = new();
-    private readonly int _maxEntries;
+    private readonly int _maxEntries = Math.Max(1, maxEntries);
     private readonly object _lock = new();
-
-    public CacheManager(int maxEntries = 100)
-    {
-        _maxEntries = Math.Max(1, maxEntries);
-    }
 
     public bool TryGet(string key, out byte[]? value, out string? etag)
     {
-        // lock to make LRU list + dictionary access consistent
         lock (_lock)
         {
             if (_cache.TryGetValue(key, out CacheEntry? entry))
             {
-                // move to front
+                // hit, move to front
                 _lruList.Remove(key);
                 _lruList.AddFirst(key);
 
@@ -31,7 +24,8 @@ public class CacheManager
                 etag = entry.ETag;
                 return true;
             }
-
+            
+            // miss
             value = null;
             etag = null;
             return false;
@@ -42,6 +36,7 @@ public class CacheManager
     {
         lock (_lock)
         {
+            // update
             if (_cache.ContainsKey(key))
             {
                 _cache[key] = new CacheEntry(value, etag);
@@ -50,9 +45,9 @@ public class CacheManager
                 return;
             }
 
+            // check capacity
             if (_cache.Count >= _maxEntries)
             {
-                // evict last
                 var last = _lruList.Last;
                 if (last != null)
                 {
@@ -62,6 +57,7 @@ public class CacheManager
                 }
             }
 
+            // add
             _cache[key] = new CacheEntry(value, etag);
             _lruList.AddFirst(key);
         }
