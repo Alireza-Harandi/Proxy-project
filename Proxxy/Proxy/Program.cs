@@ -17,8 +17,8 @@ abstract class Program
 
         var rateLimiter = new RateLimiter(maxRequests: 10, window: TimeSpan.FromSeconds(20));
         var cache = new CacheManager(maxEntries: 50);
-        var filter = new FilterManager("blacklist.txt");
-        var logger = new Logger("proxy.log");
+        var filter = new FilterManager();
+        var logger = new Logger();
         var stats = new StatisticsManager();
 
         while (true)
@@ -36,7 +36,7 @@ abstract class Program
                     }
                     finally
                     {
-                       
+                       stats.DecrementActiveClients();
                     }
                 });
             }
