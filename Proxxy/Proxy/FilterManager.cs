@@ -35,8 +35,9 @@ public class FilterManager
     public bool IsBlocked(string hostname)
     {
         if (string.IsNullOrEmpty(hostname)) return false;
+        // check domain
         if (_blacklist.Contains(hostname)) return true;
-        
+        // check subdomains
         foreach (var b in _blacklist)
         {
             if (hostname.EndsWith("." + b, StringComparison.OrdinalIgnoreCase))
